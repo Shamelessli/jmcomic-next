@@ -21,6 +21,7 @@ import com.par9uet.jm.cache.listComicImagePaths
 import com.par9uet.jm.data.models.Comic
 import com.par9uet.jm.data.models.ComicChapter
 import com.par9uet.jm.data.models.ComicPicImageState
+import com.par9uet.jm.data.models.ImageResultState
 import com.par9uet.jm.database.model.DownloadComic
 import com.par9uet.jm.database.dao.DownloadComicDao
 import com.par9uet.jm.repository.ComicRepository
@@ -33,12 +34,14 @@ import com.par9uet.jm.store.ReadHistoryManager
 import com.par9uet.jm.store.ToastManager
 import com.par9uet.jm.ui.models.CommonUIState
 import com.par9uet.jm.utils.log
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipInputStream
@@ -214,31 +217,63 @@ class ComicReadViewModel(
                     errorMsg = ""
                 )
             }
-            prefetchSet.clear()
-            val downloadComic = downloadComicDao.getById(comicId)
-            val groupId = downloadComic?.groupId?.takeIf { it != 0 } ?: comicId
-            readHistoryComicId.intValue = readHistoryManager.markRead(groupId, comicId)
-            loadLocalChapterList(comicId, downloadComic)
-            val storedPath = downloadComic?.zipPath.orEmpty()
-            if (getDownloadTreeUri(context) == null && downloadComic != null) {
-                val inferredTree = downloadComicDao.getByGroupId(groupId)
-                    .asSequence()
-                    .flatMap { sequenceOf(it.zipPath, it.coverPath) }
-                    .mapNotNull(::getTreeUriForCachePath)
-                    .firstOrNull()
-                if (inferredTree != null) {
-                    setDownloadTreeUri(context, inferredTree.toString())
-                    localSettingManager.updateDownloadTreeUri(inferredTree.toString())
+            // 磁盘/SAF 段全部移入 IO 线程：此前这些查询跑在主线程，
+            // 文件多时打开本地漫画会明显卡顿
+            val files: List<String>? = withContext(Dispatchers.IO) {
+                prefetchSet.clear()
+                val downloadComic = downloadComicDao.getById(comicId)
+                val groupId = downloadComic?.groupId?.takeIf { it != 0 } ?: comicId
+                readHistoryComicId.intValue = readHistoryManager.markRead(groupId, comicId)
+                loadLocalChapterList(comicId, downloadComic)
+                val storedPath = downloadComic?.zipPath.orEmpty()
+                if (getDownloadTreeUri(context) == null && downloadComic != null) {
+                    val inferredTree = downloadComicDao.getByGroupId(groupId)
+                        .asSequence()
+                        .flatMap { sequenceOf(it.zipPath, it.coverPath) }
+                        .mapNotNull(::getTreeUriForCachePath)
+                        .firstOrNull()
+                    if (inferredTree != null) {
+                        setDownloadTreeUri(context, inferredTree.toString())
+                        localSettingManager.updateDownloadTreeUri(inferredTree.toString())
+                    }
+                }
+                val customStorageEnabled = getDownloadTreeUri(context) != null
+                // SAF 目录授权被系统回收（如国产 ROM 清理后台）时，所有查询都会抛
+                // SecurityException 并被吞成空列表。先探测，直接给出可操作的恢复指引，
+                // 而不是让用户看到"未找到本地缓存图片"去徒劳地重新下载。
+                val activeTreeUri = getDownloadTreeUri(context)
+                if (customStorageEnabled && activeTreeUri != null &&
+                    !isSafPathAccessible(context, activeTreeUri.toString())
+                ) {
+                    return@withContext null
+                }
+                // Once a custom tree is selected it is the source of truth. Reading
+                // the old default path here made multi-page chapters appear to work
+                // while still pointing at files that had already been migrated.
+                if (customStorageEnabled && downloadComic != null) {
+                    runCatching {
+                        val currentPath = findExistingComicChapterDownloadPath(context, downloadComic)
+                            ?: getComicChapterDownloadPath(context, downloadComic)
+                        listLocalImages(context, currentPath)
+                    }.getOrDefault(emptyList())
+                        .ifEmpty {
+                            // Do not use a stale default-path URI once a custom tree
+                            // is active. The migrated tree is the only source here.
+                            emptyList()
+                        }
+                } else {
+                    if (isDocumentCachePath(storedPath) && !isSafPathAccessible(context, storedPath)) {
+                        return@withContext null
+                    }
+                    storedPath.takeIf(::isDocumentCachePath)?.let { listLocalImages(context, it) }
+                        ?: ensureLocalImageDir(context, comicId, downloadComic)
+                            ?.let(::listComicImageFiles)
+                            .orEmpty()
+                            .map(File::getAbsolutePath)
                 }
             }
-            val customStorageEnabled = getDownloadTreeUri(context) != null
-            // SAF 目录授权被系统回收（如国产 ROM 清理后台）时，所有查询都会抛
-            // SecurityException 并被吞成空列表。先探测，直接给出可操作的恢复指引，
-            // 而不是让用户看到"未找到本地缓存图片"去徒劳地重新下载。
-            val activeTreeUri = getDownloadTreeUri(context)
-            if (customStorageEnabled && activeTreeUri != null &&
-                !isSafPathAccessible(context, activeTreeUri.toString())
-            ) {
+
+            if (files == null) {
                 _comicPicState.update {
                     it.copy(
                         isLoading = false,
@@ -247,37 +282,6 @@ class ComicReadViewModel(
                     )
                 }
                 return@launch
-            }
-            // Once a custom tree is selected it is the source of truth. Reading
-            // the old default path here made multi-page chapters appear to work
-            // while still pointing at files that had already been migrated.
-            var files = if (customStorageEnabled && downloadComic != null) {
-                runCatching {
-                    val currentPath = findExistingComicChapterDownloadPath(context, downloadComic)
-                        ?: getComicChapterDownloadPath(context, downloadComic)
-                    listLocalImages(context, currentPath)
-                }.getOrDefault(emptyList())
-                    .ifEmpty {
-                        // Do not use a stale default-path URI once a custom tree
-                        // is active. The migrated tree is the only source here.
-                        emptyList()
-                    }
-            } else {
-                if (isDocumentCachePath(storedPath) && !isSafPathAccessible(context, storedPath)) {
-                    _comicPicState.update {
-                        it.copy(
-                            isLoading = false,
-                            isError = true,
-                            errorMsg = CACHE_ACCESS_DENIED_MESSAGE,
-                        )
-                    }
-                    return@launch
-                }
-                storedPath.takeIf(::isDocumentCachePath)?.let { listLocalImages(context, it) }
-                    ?: ensureLocalImageDir(context, comicId, downloadComic)
-                        ?.let(::listComicImageFiles)
-                        .orEmpty()
-                        .map(File::getAbsolutePath)
             }
 
             if (files.isEmpty()) {
@@ -389,6 +393,7 @@ class ComicReadViewModel(
                 decode(i, context)
             }
         }
+        releaseOutsideWindow(start, end)
     }
 
     fun decodeVisibleRange(firstIndex: Int, lastIndex: Int, context: Context) {
@@ -398,6 +403,28 @@ class ComicReadViewModel(
         val end = min(size - 1, max(firstIndex, lastIndex) + count)
         for (i in start..end) {
             decode(i, context)
+        }
+        releaseOutsideWindow(start, end)
+    }
+
+    /**
+     * 释放解码窗口之外的位图。章节页数多时，此前已解码的页会全部驻留内存
+     * （每页全尺寸位图可达数十 MB），从第一页滚到最后一页内存无上界增长，
+     * 低端机直接 OOM 闪退。窗口外的页释放后，滚回时 decode() 命中
+     * 解码缓存（pic_decode）自动恢复。
+     */
+    private fun releaseOutsideWindow(keepStart: Int, keepEnd: Int) {
+        val data = comicPicState.value.data ?: return
+        // 比解码窗口再宽 2 页，避免刚预解码/正在解码的页面被立刻释放
+        val margin = 2
+        val lo = (keepStart - margin).coerceAtLeast(0)
+        val hi = (keepEnd + margin).coerceAtMost(data.size - 1)
+        for (i in data.indices) {
+            if (i in lo..hi) continue
+            if (data[i].imageResultState is ImageResultState.Success) {
+                data[i].release()
+                prefetchSet.remove(i)
+            }
         }
     }
 

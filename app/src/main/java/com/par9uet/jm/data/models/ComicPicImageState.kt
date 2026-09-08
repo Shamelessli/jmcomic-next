@@ -57,6 +57,16 @@ class ComicPicImageState(
     var imageResultState by mutableStateOf<ImageResultState>(ImageResultState.Loading)
 
     /**
+     * 释放当前持有的解码位图（阅读窗口之外的页调用）。
+     * 章节页数多时，已解码页若全部驻留内存会随阅读进度线性增长直至 OOM；
+     * 释放后页面回到 Loading 占位，滚回窗口时 decode() 会优先命中
+     * 解码缓存（pic_decode）自动恢复，成本很低。
+     */
+    fun release() {
+        imageResultState = ImageResultState.Loading
+    }
+
+    /**
      * 解码并去扰乱当前页。
      *
      * @param saveToDecodeCache 是否把结果写入阅读用的解码缓存（pic_decode）。

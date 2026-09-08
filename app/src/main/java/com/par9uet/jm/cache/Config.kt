@@ -17,8 +17,39 @@ const val CACHE_ACCESS_DENIED_MESSAGE =
     "缓存目录访问授权已失效（系统可能回收了目录权限），请在 设置 → 阅读与缓存 → 缓存路径 中重新选择一次该文件夹。本地文件未丢失。"
 
 fun getCommonCacheDir(context: Context) = tryCreateDir(File(context.cacheDir, "common"))
-fun getCommonPicDecodeCacheDir(context: Context, comicId: Int) = tryCreateDir(File(context.cacheDir, "pic_decode/$comicId"))
+fun getPicDecodeRootDir(context: Context) = tryCreateDir(File(context.cacheDir, "pic_decode"))
+fun getCommonPicDecodeCacheDir(context: Context, comicId: Int) = tryCreateDir(File(getPicDecodeRootDir(context), "$comicId"))
 fun getDownloadDir(context: Context) = tryCreateDir(File(context.cacheDir, "download"))
+
+/** pic_decode 阅读解码缓存总大小上限：超出后按章节目录最旧优先清理。 */
+private const val PIC_DECODE_CACHE_MAX_BYTES = 200L * 1024 * 1024
+
+/**
+ * 限制阅读解码缓存（pic_decode）总量。每读一页都会写入一个解码后的 webp，
+ * 此前无上限、随阅读量无界增长直至吃满磁盘（还会连累同在 cacheDir 的默认下载目录
+ * 被系统整体回收）。超过 [maxBytes] 时按目录最旧优先删除，
+ * 跳过 [keepComicId]（当前正在阅读的章节）。
+ */
+fun enforcePicDecodeCacheCap(
+    context: Context,
+    keepComicId: Int? = null,
+    maxBytes: Long = PIC_DECODE_CACHE_MAX_BYTES,
+) {
+    val root = getPicDecodeRootDir(context)
+    val dirs = root.listFiles()?.filter(File::isDirectory) ?: return
+    if (dirs.isEmpty()) return
+    fun sizeOf(dir: File): Long = dir.walkBottomUp().filter(File::isFile).sumOf(File::length)
+    var total = dirs.sumOf { sizeOf(it) }
+    if (total <= maxBytes) return
+    val deletable = dirs
+        .filter { it.name != keepComicId?.toString() }
+        .sortedBy(File::lastModified)
+    for (dir in deletable) {
+        if (total <= maxBytes) break
+        val size = sizeOf(dir)
+        if (dir.deleteRecursively()) total -= size
+    }
+}
 
 /** 本进程已尝试过重申持久化授权的树 URI，避免每次读取都重复 take。 */
 private val persistedTreeUris = HashSet<String>()

@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.par9uet.jm.cache.enforcePicDecodeCacheCap
 import com.par9uet.jm.data.models.Comic
 import com.par9uet.jm.data.models.ComicChapter
 import com.par9uet.jm.store.DownloadManager
@@ -74,9 +75,11 @@ import com.par9uet.jm.store.UserManager
 import com.par9uet.jm.ui.screens.LocalMainNavController
 import com.par9uet.jm.ui.components.adaptiveDialogMaxHeight
 import com.par9uet.jm.ui.viewModel.ComicReadViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.withContext
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.getKoin
 
@@ -204,6 +207,13 @@ fun ComicReadScreen(
                 localSettingManager.localSettingState.value.shunt,
                 onSuccess
             )
+        }
+    }
+
+    // 进入阅读时控制解码缓存总量：超限的旧章节解码缓存按最旧优先清理（后台执行）
+    LaunchedEffect(comicId) {
+        withContext(Dispatchers.IO) {
+            runCatching { enforcePicDecodeCacheCap(context, keepComicId = comicId) }
         }
     }
 

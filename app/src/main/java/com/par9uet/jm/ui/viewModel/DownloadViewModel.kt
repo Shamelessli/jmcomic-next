@@ -10,10 +10,13 @@ import com.par9uet.jm.database.model.DownloadComic
 import com.par9uet.jm.store.DownloadManager
 import com.par9uet.jm.store.DownloadProgressMessageStore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -42,6 +45,7 @@ data class DownloadComicGroup(
     val progressMessage: String = "",
 )
 
+@OptIn(FlowPreview::class)
 class DownloadViewModel(
     private val downloadComicDao: DownloadComicDao,
     private val downloadManager: DownloadManager
@@ -61,21 +65,29 @@ class DownloadViewModel(
     val errorList = downloadComicDao.observeErrorList()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    // 进度消息每下一页都会变化，防抖后最多 200ms 合并一次全列表重算；
+    // distinctUntilChanged 让内容未变的重算不再触发列表重组
     val completeGroups = downloadComicDao.observeCompleteList()
         .combine(DownloadProgressMessageStore.messages) { items, messages ->
             groupDownloads(items, messages)
         }
+        .debounce(200)
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val activeGroups = combine(activeList, completeList, DownloadProgressMessageStore.messages) { activeItems, completeItems, messages ->
         groupActiveDownloads(activeItems, completeItems, messages)
     }
+        .debounce(200)
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val errorGroups = downloadComicDao.observeErrorList()
         .combine(DownloadProgressMessageStore.messages) { items, messages ->
             groupDownloads(items, messages)
         }
+        .debounce(200)
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun updateDownloadStatusFilter(status: String) {

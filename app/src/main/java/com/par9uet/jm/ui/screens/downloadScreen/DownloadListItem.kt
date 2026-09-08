@@ -36,8 +36,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,8 +45,6 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import android.net.Uri
-import com.par9uet.jm.cache.cachePathExists
-import com.par9uet.jm.cache.cachePathHasContent
 import com.par9uet.jm.cache.isDocumentCachePath
 import com.par9uet.jm.ui.viewModel.DownloadComicGroup
 import com.par9uet.jm.utils.shimmer
@@ -60,11 +58,12 @@ private fun GroupCoverImage(
     modifier: Modifier = Modifier,
     imageLoader: ImageLoader = getKoin().get()
 ) {
-    val context = LocalContext.current
-    val coverModel = coverPath.takeIf {
-        cachePathExists(context, it) && cachePathHasContent(context, it)
-    }?.let { path ->
-        if (isDocumentCachePath(path)) Uri.parse(path) else File(path)
+    // 不在组合期做存在性预检（本地是主线程磁盘 I/O，SAF 是主线程跨进程查询，
+    // 列表长、文件多时滚动明显卡顿）：直接交给 Coil 加载，失败显示占位色
+    val coverModel: Any? = when {
+        coverPath.isBlank() -> null
+        isDocumentCachePath(coverPath) -> Uri.parse(coverPath)
+        else -> File(coverPath)
     }
     if (coverModel != null) {
         AsyncImage(
@@ -72,6 +71,7 @@ private fun GroupCoverImage(
             imageLoader = imageLoader,
             contentDescription = "$title 的封面",
             contentScale = ContentScale.Crop,
+            error = ColorPainter(MaterialTheme.colorScheme.surfaceContainerLow),
             modifier = modifier,
         )
     } else {

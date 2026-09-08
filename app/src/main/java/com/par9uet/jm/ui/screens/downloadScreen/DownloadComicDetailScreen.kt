@@ -49,6 +49,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -76,8 +77,6 @@ import com.par9uet.jm.utils.exportComicsToSeparatePdf
 import com.par9uet.jm.utils.formatBytes
 import com.par9uet.jm.utils.getCachedComicInfo
 import com.par9uet.jm.cache.isDocumentCachePath
-import com.par9uet.jm.cache.cachePathExists
-import com.par9uet.jm.cache.cachePathHasContent
 import com.par9uet.jm.cache.listComicImagePaths
 import com.par9uet.jm.cache.CacheIntegrityResult
 import com.par9uet.jm.cache.checkComicCacheIntegrity
@@ -671,13 +670,11 @@ private fun LocalCover(
     coverPath: String,
     imageLoader: ImageLoader
 ) {
-    val context = LocalContext.current
+    // 不在组合期做存在性预检（主线程磁盘 I/O / SAF 跨进程查询）：交给 Coil，失败显示占位色
     val localCoverModel: Any? = when {
-        coverPath.isNotBlank() && cachePathExists(context, coverPath) &&
-            cachePathHasContent(context, coverPath) -> {
-            if (isDocumentCachePath(coverPath)) Uri.parse(coverPath) else File(coverPath)
-        }
-        else -> null
+        coverPath.isBlank() -> null
+        isDocumentCachePath(coverPath) -> Uri.parse(coverPath)
+        else -> File(coverPath)
     }
 
     if (localCoverModel != null) {
@@ -686,6 +683,7 @@ private fun LocalCover(
             imageLoader = imageLoader,
             contentDescription = "${title}的封面",
             contentScale = ContentScale.Crop,
+            error = ColorPainter(MaterialTheme.colorScheme.surfaceContainerLow),
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.75f)
