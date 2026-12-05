@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,11 +52,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -75,6 +80,7 @@ import com.par9uet.jm.store.UserManager
 import com.par9uet.jm.ui.screens.LocalMainNavController
 import com.par9uet.jm.ui.components.adaptiveDialogMaxHeight
 import com.par9uet.jm.ui.viewModel.ComicReadViewModel
+import com.par9uet.jm.utils.VolumeKeyPageTurnDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
@@ -93,7 +99,7 @@ fun ComicReadScreen(
     localSettingManager: LocalSettingManager = getKoin().get(),
     readHistoryManager: ReadHistoryManager = getKoin().get(),
     downloadManager: DownloadManager = getKoin().get(),
-    userManager: UserManager = getKoin().get()
+    userManager: UserManager = getKoin().get(),
 ) {
     val context = LocalContext.current
     val mainNavController = LocalMainNavController.current
@@ -101,6 +107,20 @@ fun ComicReadScreen(
     val size = comicReadViewModel.size
     var currentIndexState by comicReadViewModel.currentIndexState
     val localSetting by localSettingManager.localSettingState.collectAsState()
+    var brightnessOverride by rememberSaveable { mutableIntStateOf(0) }
+    val systemDark = isSystemInDarkTheme()
+    val brightnessPercent = readerBrightnessPercent(
+        localSetting.readerBrightnessEnabled, systemDark,
+        localSetting.readerLightBrightnessPercent, localSetting.readerDarkBrightnessPercent,
+        brightnessOverride,
+    )
+    val dimmingAlpha = readerDimmingAlpha(
+        localSetting.readerBrightnessEnabled,
+        systemDark,
+        localSetting.readerLightBrightnessPercent,
+        localSetting.readerDarkBrightnessPercent,
+        brightnessOverride,
+    )
     val isLogin by userManager.isLoginState.collectAsState(false)
     val comicPicState by comicReadViewModel.comicPicState.collectAsState()
     val comicDetailState by comicReadViewModel.comicDetailState.collectAsState()
@@ -119,8 +139,12 @@ fun ComicReadScreen(
     var selectedCacheChapterIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var loadedComicId by comicReadViewModel.loadedComicId
     val readHistoryComicId by comicReadViewModel.readHistoryComicId
-    val readChapterIds = remember(readHistory, readHistoryComicId) {
-        if (readHistoryComicId > 0) {
+    val readChapterIds = remember(
+        readHistory,
+        readHistoryComicId,
+        localSetting.chapterReadingMemoryEnabled,
+    ) {
+        if (localSetting.chapterReadingMemoryEnabled && readHistoryComicId > 0) {
             readHistoryManager.readChapterIds(readHistoryComicId, readHistory)
         } else {
             emptySet()
@@ -158,10 +182,11 @@ fun ComicReadScreen(
 
     fun updateIndexFromReader(value: Float) {
         val target = value.toInt().coerceIn(0, maxOf(0, size - 1))
-        if (target != currentIndexState) {
+        if (target != currentIndexState && localSetting.readMode != "scroll") {
             zoomState.reset()
-            currentIndexState = target
         }
+        // Keep the toolbar and reading-memory state driven by one observable source.
+        currentIndexState = target
     }
 
     fun jumpToIndex(index: Int) {
@@ -175,21 +200,35 @@ fun ComicReadScreen(
         comicReadViewModel.showToolBar()
     }
 
+    val volumePageTurnHandler = rememberUpdatedState<(Boolean) -> Unit> { isVolumeUp ->
+        val currentIndex = comicReadViewModel.currentIndexState.intValue
+        jumpToIndex(if (isVolumeUp) currentIndex - 1 else currentIndex + 1)
+    }
+    DisposableEffect(comicId, localOnly, localSetting.volumeKeyPageTurningEnabled) {
+        if (!localSetting.volumeKeyPageTurningEnabled) {
+            onDispose { }
+        } else {
+            val unregister = VolumeKeyPageTurnDispatcher.register { isVolumeUp ->
+                volumePageTurnHandler.value(isVolumeUp)
+            }
+            onDispose { unregister() }
+        }
+    }
+
     LaunchedEffect(comicId) {
-        val onSuccess = {
-            if (loadedComicId != comicId) {
-                // 按进入本页的意图决定起始位置：下一章到首页、上一章到末页、其余按章节断点续读
-                val savedIndex = when (readerStart) {
+        val readingMemoryEnabled = localSetting.comicReadingMemoryEnabled
+        val onSuccess: (Int) -> Unit = { savedIndex ->
+            if (loadedComicId != comicId || !readingMemoryEnabled) {
+                // Read the ViewModel state directly: composition can still hold
+                // the old zero page count in the frame where data arrives.
+                val lastPage = maxOf(0, comicReadViewModel.size - 1)
+                val restoredIndex = when (readerStart) {
                     ReaderStartPage.FIRST -> 0
-                    ReaderStartPage.LAST -> maxOf(0, size - 1)
-                    ReaderStartPage.RESUME -> {
-                        if (readHistoryComicId > 0) {
-                            readHistoryManager.lastReadPageIndex(readHistoryComicId, comicId, readHistory)
-                        } else 0
-                    }
+                    ReaderStartPage.LAST -> lastPage
+                    ReaderStartPage.RESUME -> if (readingMemoryEnabled) savedIndex.coerceIn(0, lastPage) else 0
                 }
-                currentIndexState = savedIndex
-                targetIndex = savedIndex
+                currentIndexState = restoredIndex
+                targetIndex = restoredIndex
                 loadedComicId = comicId
             } else {
                 targetIndex = currentIndexState.coerceAtLeast(0)
@@ -199,13 +238,18 @@ fun ComicReadScreen(
         }
         if (localOnly) {
             comicReadViewModel.clearComicDetail()
-            comicReadViewModel.getLocalComicPicList(comicId, context, onSuccess)
+            comicReadViewModel.getLocalComicPicList(
+                comicId = comicId,
+                context = context,
+                restoreReadingMemory = readingMemoryEnabled,
+                onSuccess = onSuccess,
+            )
         } else {
-            comicReadViewModel.getComicDetail(comicId)
-            comicReadViewModel.getComicPicList(
-                comicId,
-                localSettingManager.localSettingState.value.shunt,
-                onSuccess
+            comicReadViewModel.loadRemoteComicChapter(
+                comicId = comicId,
+                shunt = localSettingManager.localSettingState.value.shunt,
+                restoreReadingMemory = readingMemoryEnabled,
+                onSuccess = onSuccess,
             )
         }
     }
@@ -218,22 +262,26 @@ fun ComicReadScreen(
     }
 
     // 退出阅读时保存当前页数进度
-    DisposableEffect(comicId, size) {
+    val latestPageIndex by rememberUpdatedState(currentIndexState)
+    val latestPageCount by rememberUpdatedState(size)
+    val latestHistoryComicId by rememberUpdatedState(readHistoryComicId)
+    val latestReadingMemoryEnabled by rememberUpdatedState(localSetting.comicReadingMemoryEnabled)
+    DisposableEffect(comicId) {
         onDispose {
-            if (size > 0 && readHistoryComicId > 0) {
+            if (latestReadingMemoryEnabled && latestPageCount > 0 && latestHistoryComicId > 0) {
                 readHistoryManager.saveReadProgress(
-                    readHistoryComicId,
+                    latestHistoryComicId,
                     comicId,
-                    currentIndexState,
-                    size
+                    latestPageIndex,
+                    latestPageCount
                 )
             }
         }
     }
 
     // 阅读位置稳定后主动保存进度，避免切换章节时进度只依赖退出时机
-    LaunchedEffect(readHistoryComicId, loadedComicId, comicId, size) {
-        if (readHistoryComicId <= 0 || size <= 0 || loadedComicId != comicId) {
+    LaunchedEffect(readHistoryComicId, loadedComicId, comicId, size, localSetting.comicReadingMemoryEnabled) {
+        if (!localSetting.comicReadingMemoryEnabled || readHistoryComicId <= 0 || size <= 0 || loadedComicId != comicId) {
             return@LaunchedEffect
         }
         snapshotFlow { currentIndexState }
@@ -290,23 +338,30 @@ fun ComicReadScreen(
                 modifier = Modifier.align(Alignment.Center)
             )
         } else {
-            if (localSetting.readMode == "scroll") {
-                ComicScrollRead(
-                    lazyListState = lazyListState,
-                    pagerState = pagerState,
-                    targetIndex = targetIndex,
-                    zoomState = zoomState,
-                    onUpdateSliderValue = { updateIndexFromReader(it) }
-                )
-            } else {
-                ComicPageRead(
-                    lazyListState = lazyListState,
-                    pagerState = pagerState,
-                    targetIndex = targetIndex,
-                    zoomState = zoomState,
-                    tapOnly = localSetting.readMode == "tap",
-                    onUpdateSliderValue = { updateIndexFromReader(it) }
-                )
+            Box(Modifier.fillMaxSize().drawWithContent {
+                drawContent()
+                if (dimmingAlpha > 0f) drawRect(Color.Black.copy(alpha = dimmingAlpha))
+            }) {
+                if (localSetting.readMode == "scroll") {
+                    ComicScrollRead(
+                        lazyListState = lazyListState,
+                        pagerState = pagerState,
+                        targetIndex = targetIndex,
+                        zoomState = zoomState,
+                        comicReadViewModel = comicReadViewModel,
+                        onUpdateSliderValue = { updateIndexFromReader(it) }
+                    )
+                } else {
+                    ComicPageRead(
+                        lazyListState = lazyListState,
+                        pagerState = pagerState,
+                        targetIndex = targetIndex,
+                        zoomState = zoomState,
+                        comicReadViewModel = comicReadViewModel,
+                        tapOnly = localSetting.readMode == "tap",
+                        onUpdateSliderValue = { updateIndexFromReader(it) }
+                    )
+                }
             }
             AnimatedVisibility(
                 modifier = Modifier
@@ -361,7 +416,7 @@ fun ComicReadScreen(
                         if (readableChapters.isNotEmpty()) {
                             activeDialog = ReadPanelDialog.Chapter
                         }
-                    }
+                    },
                 )
             }
             AnimatedVisibility(
@@ -385,7 +440,11 @@ fun ComicReadScreen(
                     onPreviousChapter = { navigateToChapter(previousChapter, ReaderStartPage.LAST) },
                     onNextChapter = { navigateToChapter(nextChapter, ReaderStartPage.FIRST) },
                     onPageSelected = { jumpToIndex(it) },
-                    onResetZoom = { zoomState.reset() }
+                    onResetZoom = { zoomState.reset() },
+                    brightnessPercent = brightnessPercent,
+                    brightnessOverridden = brightnessOverride > 0,
+                    onBrightnessChange = { brightnessOverride = it.coerceIn(1, 100) },
+                    onRestoreBrightness = { brightnessOverride = 0 },
                 )
             }
             AnimatedVisibility(

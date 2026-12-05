@@ -18,6 +18,8 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.par9uet.jm.MainActivity
 import com.par9uet.jm.R
+import com.par9uet.jm.cache.applyComicCoverCache
+import com.par9uet.jm.cache.comicCoverCacheKey
 import com.par9uet.jm.cache.getComicChapterDownloadPath
 import com.par9uet.jm.cache.getComicCoverDownloadPath
 import com.par9uet.jm.cache.getOrCreateCacheFile
@@ -211,6 +213,12 @@ class DownloadComicWorker(
                     try {
                         val request = ImageRequest.Builder(appContext)
                             .data(coverUrl)
+                            .applyComicCoverCache(
+                                comicCoverCacheKey(
+                                    coverOwnerId,
+                                    localSettingManager.localSettingState.value.coverCacheDurationHours,
+                                )
+                            )
                             .allowHardware(false)
                             .build()
                         when (val result = imageLoader.execute(request)) {

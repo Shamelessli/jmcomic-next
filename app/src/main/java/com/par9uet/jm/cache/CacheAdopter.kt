@@ -117,10 +117,14 @@ class CacheAdopter(
         val treeUri = getDownloadTreeUri(context)
         val result = mutableListOf<Pair<String, String>>()
         if (treeUri == null) {
-            val parent = File(getDownloadDir(context), dirName).parentFile ?: return emptyList()
-            parent.listFiles()
-                ?.filter { it.isDirectory && isRenamedVariant(dirName, it.name) }
-                ?.forEach { result += it.absolutePath to it.name }
+            listOf(getDownloadDir(context), getLegacyDownloadDir(context))
+                .distinctBy(File::getAbsolutePath)
+                .filter(File::isDirectory)
+                .forEach { parent ->
+                    parent.listFiles()
+                        ?.filter { it.isDirectory && isRenamedVariant(dirName, it.name) }
+                        ?.forEach { result += it.absolutePath to it.name }
+                }
         } else {
             val root = DocumentsContract.buildDocumentUriUsingTree(
                 treeUri, DocumentsContract.getTreeDocumentId(treeUri),

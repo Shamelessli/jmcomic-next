@@ -52,7 +52,12 @@ class ComicPageDownloader(
                 deleteInvalidCacheFile(filePath)
                 delay(retryDelayMillis * (attempt + 1))
             }
-            imageState.decode(appContext, saveToDecodeCache = false)
+            imageState.decode(
+                appContext,
+                forceReload = attempt > 0,
+                saveToDecodeCache = false,
+                autoRetry = false,
+            )
             when (val result = imageState.imageResultState) {
                 is ImageResultState.Success -> {
                     try {

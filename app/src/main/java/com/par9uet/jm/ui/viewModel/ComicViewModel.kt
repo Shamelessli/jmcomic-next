@@ -2,33 +2,38 @@ package com.par9uet.jm.ui.viewModel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.paging.Pager
-import androidx.paging.PagingConfig
 import androidx.paging.cachedIn
 import com.par9uet.jm.data.models.ComicSearchOrderFilter
+import com.par9uet.jm.data.models.ComicRankCategory
+import com.par9uet.jm.data.models.ComicRankPeriod
+import com.par9uet.jm.data.models.ComicRankingFilter
 import com.par9uet.jm.data.models.HomeComicSwiperItem
 import com.par9uet.jm.data.models.WeekData
 import com.par9uet.jm.repository.ComicRepository
+import com.par9uet.jm.repository.ComicTagFilter
 import com.par9uet.jm.retrofit.model.HomeSwiperComicListItemResponse
 import com.par9uet.jm.retrofit.model.NetWorkResult
 import com.par9uet.jm.retrofit.model.WeekResponse
 import com.par9uet.jm.store.LocalSettingManager
 import com.par9uet.jm.ui.models.CommonUIState
 import com.par9uet.jm.ui.pagingSource.SearchComicFilter
+import com.par9uet.jm.ui.pagingSource.ComicPageController
 import com.par9uet.jm.ui.pagingSource.SearchComicPagingSource
+import com.par9uet.jm.ui.pagingSource.ComicRankingPagingSource
 import com.par9uet.jm.ui.pagingSource.WeekComicPagingSource
 import com.par9uet.jm.ui.pagingSource.WeekFilter
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 
 class ComicViewModel(
     private val comicRepository: ComicRepository,
     private val localSettingManager: LocalSettingManager,
+    private val comicTagFilter: ComicTagFilter,
 ) : ViewModel() {
     data class HomeComicUIState(
         val isLoading: Boolean = true,
@@ -39,8 +44,16 @@ class ComicViewModel(
 
     private val _homeComicState = MutableStateFlow(HomeComicUIState())
     val homeComicState = _homeComicState.asStateFlow()
-    fun getHomeComic() {
-        viewModelScope.launch {
+    private var homeJob: Job? = null
+    private var homeSource: String? = null
+    fun getHomeComic(forceRefresh: Boolean = true) {
+        val source = localSettingManager.localSettingState.value.comicApiSource
+        if (!forceRefresh && homeSource == source &&
+            (homeJob?.isActive == true || _homeComicState.value.list.isNotEmpty())
+        ) return
+        homeJob?.cancel()
+        homeSource = source
+        homeJob = viewModelScope.launch {
             _homeComicState.update {
                 it.copy(
                     isLoading = true,
@@ -48,7 +61,14 @@ class ComicViewModel(
                     errorMsg = ""
                 )
             }
-            when (val data = comicRepository.getHomeSwiperComicList()) {
+            when (val data = comicRepository.getHomeSwiperComicList { firstContent ->
+                _homeComicState.update { state ->
+                    if (state.list.isEmpty()) state.copy(
+                        list = firstContent.map { it.toHomeComicSwiperItem() },
+                        isError = false,
+                    ) else state
+                }
+            }) {
                 is NetWorkResult.Error -> {
                     _homeComicState.update {
                         it.copy(isError = true, errorMsg = data.message)
@@ -72,29 +92,22 @@ class ComicViewModel(
     private val _searchComicIdState = MutableStateFlow<Int?>(null)
     val searchComicIdState = _searchComicIdState.asStateFlow()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val searchComicPager = combine(
-        _searchComicFilterState,
-        localSettingManager.localSettingState
-    ) { filter, localSetting -> filter to localSetting.blockedTagList }
-        .flatMapLatest { (filter, blockedTagList) ->
-        Pager(
-            config = PagingConfig(
-                pageSize = 20,
-                prefetchDistance = 6,
-                initialLoadSize = 20
-            ),
-            pagingSourceFactory = {
-                SearchComicPagingSource(
-                    comicRepository,
-                    filter.copy(excludedTags = (filter.excludedTags + blockedTagList).distinct()),
-                ) { id ->
-                    _searchComicIdState.update {
-                        id
-                    }
-                }
-            }
-        ).flow
+    val searchPagination = ComicPageController()
+    val searchComicPager = searchPagination.pagingFlow(
+        filters = combine(_searchComicFilterState, localSettingManager.localSettingState) { filter, setting ->
+            filter.copy(
+                excludedTags = (filter.excludedTags + setting.blockedTagList).distinct(),
+                    apiSource = "${setting.comicApiSource}|${setting.api}",
+            )
+        },
+    ) { filter ->
+        SearchComicPagingSource(
+            comicRepository = comicRepository,
+            filter = filter,
+            onFindSingleComicId = { id -> _searchComicIdState.value = id },
+            tagFilter = comicTagFilter,
+            tagSource = filter.apiSource,
+        )
     }.cachedIn(viewModelScope)
 
     fun changeSearchComicOrderFilter(order: ComicSearchOrderFilter) {
@@ -115,18 +128,48 @@ class ComicViewModel(
         }
     }
 
-    fun changeSearchComicContent(searchContent: String, excludedTags: List<String>) {
+    fun changeSearchComicContent(
+        searchContent: String,
+        excludedTags: List<String>,
+        mainTag: Int = 0,
+    ) {
         _searchComicIdState.update { null }
         _searchComicFilterState.update {
             it.copy(
                 searchContent = searchContent,
-                excludedTags = excludedTags
+                excludedTags = excludedTags,
+                mainTag = mainTag,
             )
         }
     }
 
     fun consumeSearchComicId() {
         _searchComicIdState.update { null }
+    }
+
+    private val _comicRankingFilterState = MutableStateFlow<ComicRankingFilter?>(null)
+    val comicRankingFilterState = _comicRankingFilterState.asStateFlow()
+
+    val rankingPagination = ComicPageController()
+    val comicRankingPager = rankingPagination.pagingFlow(
+        filters = combine(
+            _comicRankingFilterState.filterNotNull(),
+            localSettingManager.localSettingState,
+        ) { filter, setting -> Triple(filter, setting.blockedTagList.distinct(), setting.comicApiSource) },
+    ) { (filter, blockedTags, _) ->
+        ComicRankingPagingSource(comicRepository, filter, blockedTags)
+    }.cachedIn(viewModelScope)
+
+    fun setComicRankingFilter(
+        tagName: String,
+        category: ComicRankCategory?,
+        period: ComicRankPeriod,
+    ) {
+        _comicRankingFilterState.value = ComicRankingFilter(
+            tagName = tagName,
+            category = category,
+            period = period,
+        )
     }
 
     private val _weekDataState = MutableStateFlow(CommonUIState<WeekData>())
@@ -173,28 +216,23 @@ class ComicViewModel(
     private val _weekFilterState = MutableStateFlow(WeekFilter())
     val weekFilterState = _weekFilterState.asStateFlow()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val weekComicPager = combine(
-        _weekFilterState,
-        localSettingManager.localSettingState
-    ) { filter, localSetting ->
-        filter to (localSetting.blockedTagList + localSetting.homeExcludedTags).distinct()
-    }
-        .flatMapLatest { (filter, blockedTagList) ->
-        Pager(
-            config = PagingConfig(
-                pageSize = 20,
-                prefetchDistance = 6,
-                initialLoadSize = 20
-            ),
-            pagingSourceFactory = {
-                WeekComicPagingSource(
-                    comicRepository,
-                    filter,
-                    blockedTagList
-                )
-            }
-        ).flow
+    val weekPagination = ComicPageController()
+    val weekComicPager = weekPagination.pagingFlow(
+        filters = combine(_weekFilterState, localSettingManager.localSettingState) { filter, setting ->
+            Triple(
+                filter,
+                (setting.blockedTagList + setting.homeExcludedTags).distinct(),
+                "${setting.comicApiSource}|${setting.api}",
+            )
+        },
+    ) { (filter, blockedTags, source) ->
+        WeekComicPagingSource(
+            comicRepository = comicRepository,
+            filter = filter,
+            blockedTagList = blockedTags,
+            tagFilter = comicTagFilter,
+            tagSource = source,
+        )
     }.cachedIn(viewModelScope)
 
     fun changeWeekCategoryFilter(categoryId: String?) {

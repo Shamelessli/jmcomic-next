@@ -26,6 +26,9 @@ fun getTreeUriForCachePath(path: String): Uri? = runCatching {
 fun getComicDownloadRootPath(context: Context, comic: DownloadComic): String {
     val treeUri = getDownloadTreeUri(context)
     val groupId = CacheRootIndex.groupIdFor(comic.id, comic.groupId)
+    if (treeUri != null) {
+        ensureDownloadTreeHiddenFromGallery(context, treeUri.toString())
+    }
     // 优先使用已登记的根目录：SAF 在 createDocument 重名时会改名（漫画 → 漫画1），
     // 目录名又不入库，导致同一本书散落到多个兄弟根。命中登记值后封面/章节/config
     // 都收敛到同一个根，从源头止住重复目录。
@@ -332,7 +335,16 @@ fun writeDocumentComicCacheConfig(
     gson: Gson = Gson(),
 ) {
     val rootPath = getComicDownloadRootPath(context, comic)
-    val coverPath = getComicCoverDownloadPath(context, comic)
+    // Do not create a placeholder cover document while merely writing the
+    // manifest. SAF providers persist a newly-created document immediately,
+    // so calling getComicCoverDownloadPath here used to leave a 0-byte
+    // cover.webp behind whenever the cover request had failed.
+    val coverPath = findCacheChildPath(context, rootPath, "cover.webp")
+        ?.takeIf { cachePathHasContent(context, it) }
+        ?: chapters.asSequence()
+            .map { it.coverPath }
+            .firstOrNull { it.isNotBlank() && cachePathHasContent(context, it) }
+            .orEmpty()
     val config = buildComicCacheConfig(comic, chapters, rootPath, coverPath) { path ->
         listComicImageEntries(context, path).map(CacheImageEntry::name)
     }

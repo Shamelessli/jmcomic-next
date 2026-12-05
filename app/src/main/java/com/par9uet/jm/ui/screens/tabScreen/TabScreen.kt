@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -28,6 +29,7 @@ import com.par9uet.jm.ui.screens.UserCollectComicScreen
 import com.par9uet.jm.ui.screens.UserScreen
 import com.par9uet.jm.store.LocalSettingManager
 import com.par9uet.jm.store.UserManager
+import com.par9uet.jm.ui.theme.LocalAppMotion
 import org.koin.compose.getKoin
 
 @Composable
@@ -37,6 +39,7 @@ fun TabScreen(
     localSettingManager: LocalSettingManager = getKoin().get()
 ) {
     val tabNavController = rememberNavController()
+    val motion = LocalAppMotion.current
     val mainNavController = LocalMainNavController.current
     val navBackStackEntry by tabNavController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -65,6 +68,8 @@ fun TabScreen(
                     }
                 },
                 topBar = {
+                    // Keep the page title visible; only the collection
+                    // controls below it collapse while scrolling.
                     TopBarComponent()
                 }
             ) { innerPadding ->
@@ -79,6 +84,10 @@ fun TabScreen(
                     NavHost(
                         modifier = Modifier.weight(1f),
                         navController = tabNavController,
+                        enterTransition = { motion.enter() },
+                        exitTransition = { motion.exit() },
+                        popEnterTransition = { motion.enter(back = true) },
+                        popExitTransition = { motion.exit(back = true) },
                         startDestination = tabName
                     ) {
                         composable("home") {
@@ -97,7 +106,9 @@ fun TabScreen(
                                 }
                             }
                             if (isLogin) {
-                                UserCollectComicScreen(useScaffold = false)
+                                UserCollectComicScreen(
+                                    useScaffold = false,
+                                )
                             }
                         }
                     }

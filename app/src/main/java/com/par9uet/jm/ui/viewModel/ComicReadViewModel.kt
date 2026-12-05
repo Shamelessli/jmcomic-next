@@ -208,7 +208,35 @@ class ComicReadViewModel(
         }
     }
 
-    fun getLocalComicPicList(comicId: Int, context: Context, onSuccess: (() -> Unit)? = null) {
+    /**
+     * Start metadata and page-list requests together, but calculate recovery from
+     * the persisted chapter key before either response can overwrite reader state.
+     */
+    fun loadRemoteComicChapter(
+        comicId: Int,
+        shunt: String,
+        restoreReadingMemory: Boolean,
+        onSuccess: (savedPageIndex: Int) -> Unit,
+    ) {
+        val historyComicKey = readHistoryManager.historyKeyForChapter(comicId)
+        val savedPageIndex = if (restoreReadingMemory) {
+            readHistoryManager.lastReadPageIndex(historyComicKey, comicId)
+        } else {
+            0
+        }
+        readHistoryComicId.intValue = historyComicKey
+        getComicDetail(comicId)
+        getComicPicList(comicId, shunt) {
+            onSuccess(savedPageIndex)
+        }
+    }
+
+    fun getLocalComicPicList(
+        comicId: Int,
+        context: Context,
+        restoreReadingMemory: Boolean,
+        onSuccess: ((savedPageIndex: Int) -> Unit)? = null,
+    ) {
         viewModelScope.launch {
             _comicPicState.update {
                 it.copy(
@@ -219,11 +247,16 @@ class ComicReadViewModel(
             }
             // 磁盘/SAF 段全部移入 IO 线程：此前这些查询跑在主线程，
             // 文件多时打开本地漫画会明显卡顿
-            val files: List<String>? = withContext(Dispatchers.IO) {
+            val localLoadResult = withContext(Dispatchers.IO) {
                 prefetchSet.clear()
                 val downloadComic = downloadComicDao.getById(comicId)
                 val groupId = downloadComic?.groupId?.takeIf { it != 0 } ?: comicId
-                readHistoryComicId.intValue = readHistoryManager.markRead(groupId, comicId)
+                val savedPageIndex = if (restoreReadingMemory) {
+                    readHistoryManager.lastReadPageIndex(groupId, comicId)
+                } else {
+                    0
+                }
+                readHistoryComicId.intValue = groupId
                 loadLocalChapterList(comicId, downloadComic)
                 val storedPath = downloadComic?.zipPath.orEmpty()
                 if (getDownloadTreeUri(context) == null && downloadComic != null) {
@@ -242,15 +275,14 @@ class ComicReadViewModel(
                 // SecurityException 并被吞成空列表。先探测，直接给出可操作的恢复指引，
                 // 而不是让用户看到"未找到本地缓存图片"去徒劳地重新下载。
                 val activeTreeUri = getDownloadTreeUri(context)
-                if (customStorageEnabled && activeTreeUri != null &&
+                val files = if (customStorageEnabled && activeTreeUri != null &&
                     !isSafPathAccessible(context, activeTreeUri.toString())
                 ) {
-                    return@withContext null
-                }
-                // Once a custom tree is selected it is the source of truth. Reading
-                // the old default path here made multi-page chapters appear to work
-                // while still pointing at files that had already been migrated.
-                if (customStorageEnabled && downloadComic != null) {
+                    null
+                } else if (customStorageEnabled && downloadComic != null) {
+                    // Once a custom tree is selected it is the source of truth. Reading
+                    // the old default path here made multi-page chapters appear to work
+                    // while still pointing at files that had already been migrated.
                     runCatching {
                         val currentPath = findExistingComicChapterDownloadPath(context, downloadComic)
                             ?: getComicChapterDownloadPath(context, downloadComic)
@@ -261,17 +293,18 @@ class ComicReadViewModel(
                             // is active. The migrated tree is the only source here.
                             emptyList()
                         }
+                } else if (isDocumentCachePath(storedPath) && !isSafPathAccessible(context, storedPath)) {
+                    null
                 } else {
-                    if (isDocumentCachePath(storedPath) && !isSafPathAccessible(context, storedPath)) {
-                        return@withContext null
-                    }
                     storedPath.takeIf(::isDocumentCachePath)?.let { listLocalImages(context, it) }
                         ?: ensureLocalImageDir(context, comicId, downloadComic)
                             ?.let(::listComicImageFiles)
                             .orEmpty()
                             .map(File::getAbsolutePath)
                 }
+                Triple(groupId, savedPageIndex, files)
             }
+            val (groupId, savedPageIndex, files) = localLoadResult
 
             if (files == null) {
                 _comicPicState.update {
@@ -295,6 +328,7 @@ class ComicReadViewModel(
                 return@launch
             }
 
+            readHistoryManager.markRead(groupId, comicId)
             _comicPicState.update {
                 it.copy(
                     data = files.mapIndexed { index, path ->
@@ -310,7 +344,7 @@ class ComicReadViewModel(
                     isLoading = false
                 )
             }
-            onSuccess?.invoke()
+            onSuccess?.invoke(savedPageIndex)
         }
     }
 

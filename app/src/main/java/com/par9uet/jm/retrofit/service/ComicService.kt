@@ -56,6 +56,25 @@ interface ComicService {
         @Query("page") page: Int,
         @Query("o") order: String,
         @Query("search_query") searchContent: String,
+        @Query("main_tag") mainTag: Int = 0,
+        @Query("t") time: String? = null,
+    ): ResponseWrapper<ComicListResponse>
+
+    @GET("search")
+    suspend fun getComicTagRankList(
+        @Query("page") page: Int,
+        @Query("main_tag") mainTag: Int,
+        @Query("search_query") tagName: String,
+        @Query("o") order: String,
+        @Query("t") time: String,
+    ): ResponseWrapper<ComicListResponse>
+
+    @GET("categories/filter")
+    suspend fun getComicCategoryRankList(
+        @Query("page") page: Int,
+        @Query("order") order: String = "",
+        @Query("c") category: String,
+        @Query("o") orderByTime: String,
     ): ResponseWrapper<ComicListResponse>
 
     @GET("week")

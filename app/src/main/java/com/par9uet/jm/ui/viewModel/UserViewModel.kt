@@ -1,25 +1,32 @@
 package com.par9uet.jm.ui.viewModel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.cachedIn
+import coil.ImageLoader
+import com.par9uet.jm.cache.preloadComicCovers
+import com.par9uet.jm.data.models.COMIC_API_SOURCE_NETWORK
 import com.par9uet.jm.data.models.CollectComicOrderFilter
 import com.par9uet.jm.data.models.Comic
 import com.par9uet.jm.data.models.SignInData
 import com.par9uet.jm.data.models.TagFilterLogic
 import com.par9uet.jm.repository.ComicRepository
 import com.par9uet.jm.repository.UserRepository
+import com.par9uet.jm.repository.FavoriteWarmupSession
 import com.par9uet.jm.retrofit.model.LoginResponse
 import com.par9uet.jm.retrofit.model.NetWorkResult
 import com.par9uet.jm.retrofit.model.SignInDataResponse
 import com.par9uet.jm.retrofit.model.SignInResponse
+import com.par9uet.jm.retrofit.model.UserCollectComicListResponse
 import com.par9uet.jm.store.DownloadManager
 import com.par9uet.jm.store.LocalSettingManager
 import com.par9uet.jm.store.ToastManager
 import com.par9uet.jm.store.UserManager
 import com.par9uet.jm.ui.models.CommonUIState
+import com.par9uet.jm.ui.pagingSource.ComicPageController
 import com.par9uet.jm.ui.pagingSource.CollectComicPagingSource
 import com.par9uet.jm.ui.pagingSource.HistoryComicPagingSource
 import com.par9uet.jm.ui.pagingSource.HistoryCommentPagingSource
@@ -27,17 +34,31 @@ import com.par9uet.jm.utils.filterBlockedTags
 import com.par9uet.jm.utils.log
 import com.par9uet.jm.utils.logError
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class CollectComicLocalFilter(
     val searchText: String = "",
     val selectedTags: Set<String> = emptySet(),
+    val selectedRoles: Set<String> = emptySet(),
     val selectedAuthors: Set<String> = emptySet(),
+    val selectedTypes: Set<String> = emptySet(),
     val tagLogic: TagFilterLogic = TagFilterLogic.AND
 )
 
@@ -55,7 +76,10 @@ private data class CollectPagerKey(
     val order: CollectComicOrderFilter,
     val blockedTagList: List<String>,
     val filter: CollectComicLocalFilter,
-    val folderId: Int
+    val folderId: Int,
+    val preloadVersion: Int,
+    val apiSource: String,
+    val userId: Int = 0,
 )
 
 class UserViewModel(
@@ -104,6 +128,14 @@ class UserViewModel(
     }
 
     fun logout() {
+        favoriteWarmup?.close()
+        favoriteWarmup = null
+        favoriteWarmupKey = null
+        favoritePreloadJob?.cancel()
+        favoritePreloadJob = null
+        favoritePreloadCompleted = false
+        _preloadedFavoritePage.value = null
+        _favoritePreloadVersion.update { it + 1 }
         viewModelScope.launch {
             userManager.clearUser()
         }
@@ -115,46 +147,142 @@ class UserViewModel(
     val collectComicFilter = _collectComicFilter.asStateFlow()
     private val _collectTagCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     val collectTagCounts = _collectTagCounts.asStateFlow()
+    private val _collectRoleCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val collectRoleCounts = _collectRoleCounts.asStateFlow()
     private val _collectAuthorCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     val collectAuthorCounts = _collectAuthorCounts.asStateFlow()
+    private val _collectTypeCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val collectTypeCounts = _collectTypeCounts.asStateFlow()
     private val _selectedFolderId = MutableStateFlow(0)
     val selectedFolderId = _selectedFolderId.asStateFlow()
     private val _folderList = MutableStateFlow<Map<String, String>>(emptyMap())
     val folderList = _folderList.asStateFlow()
     private val _collectEditState = MutableStateFlow(CollectEditState())
     val collectEditState = _collectEditState.asStateFlow()
+    private var collectTagCountJob: Job? = null
+    private var collectTagCountKey = ""
+    private var collectFilterStatsRequested = false
+    private var favoritePreloadJob: Job? = null
+    private var favoritePreloadCompleted = false
+    private val _preloadedFavoritePage = MutableStateFlow<UserCollectComicListResponse?>(null)
+    private val _favoritePreloadVersion = MutableStateFlow(0)
+    private var favoriteWarmup: FavoriteWarmupSession? = null
+    private var favoriteWarmupKey: Pair<Int, String>? = null
+    private val favoriteForeground = MutableStateFlow(false)
+
+    private fun favoriteSession(userId: Int, source: String): FavoriteWarmupSession {
+        val key = userId to source
+        if (favoriteWarmupKey != key || favoriteWarmup == null) {
+            favoritePreloadJob?.cancel()
+            favoriteWarmup?.close()
+            favoritePreloadCompleted = false
+            _preloadedFavoritePage.value = null
+            favoriteForeground.value = false
+            favoriteWarmupKey = key
+            favoriteWarmup = FavoriteWarmupSession(viewModelScope) { page ->
+                userRepository.getCollectComicList(page, CollectComicOrderFilter.COLLECT_TIME, 0)
+            }
+        }
+        return checkNotNull(favoriteWarmup)
+    }
+
+    val collectPagination = ComicPageController()
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val collectComicPager = combine(
-        _collectComicOrder,
-        localSettingManager.localSettingState,
-        _collectComicFilter,
-        _selectedFolderId
-    ) { order, localSetting, filter, folderId ->
-        CollectPagerKey(order, localSetting.blockedTagList, filter, folderId)
-    }.flatMapLatest { key ->
-        Pager(
-            config = PagingConfig(pageSize = 20, prefetchDistance = 6, initialLoadSize = 20),
-            pagingSourceFactory = {
-                CollectComicPagingSource(
-                    userRepository,
-                    key.order,
-                    key.blockedTagList,
-                    key.filter.searchText,
-                    key.filter.selectedTags,
-                    key.filter.selectedAuthors,
-                    key.folderId,
-                    key.filter.tagLogic
-                )
-            }
-        ).flow
+    val collectComicPager = collectPagination.pagingFlow(
+        filters = combine(
+            _collectComicOrder,
+            localSettingManager.localSettingState,
+            _collectComicFilter,
+            _selectedFolderId,
+            _favoritePreloadVersion,
+        ) { order, localSetting, filter, folderId, preloadVersion ->
+            CollectPagerKey(order, localSetting.blockedTagList, filter, folderId, preloadVersion, localSetting.comicApiSource)
+        }.combine(userManager.userState.map { it.data?.id ?: 0 }.distinctUntilChanged()) { key, id ->
+            key.copy(userId = id)
+        },
+    ) { key ->
+        CollectComicPagingSource(
+            userRepository,
+            key.order,
+            key.blockedTagList,
+            key.filter.searchText,
+            key.filter.selectedTags,
+            key.filter.selectedRoles,
+            key.filter.selectedAuthors,
+            key.filter.selectedTypes,
+            key.folderId,
+            key.filter.tagLogic,
+            _preloadedFavoritePage.value.takeIf {
+                key.order == CollectComicOrderFilter.COLLECT_TIME &&
+                    key.folderId == 0 &&
+                    key.filter.searchText.isBlank() &&
+                    key.filter.selectedTags.isEmpty() &&
+                    key.filter.selectedRoles.isEmpty() &&
+                    key.filter.selectedAuthors.isEmpty() &&
+                    key.filter.selectedTypes.isEmpty()
+            },
+            warmPage = if (key.userId > 0 && key.order == CollectComicOrderFilter.COLLECT_TIME && key.folderId == 0) {
+                favoriteSession(key.userId, key.apiSource)::page
+            } else null,
+        )
     }.cachedIn(viewModelScope)
+
+    /**
+     * 与首页并行准备收藏首个展示页。后台与前台共享请求；封面及标签分阶段加载。
+     */
+    fun preloadFavorites(
+        context: Context,
+        imageLoader: ImageLoader,
+        homeReady: Flow<Boolean> = flowOf(true),
+        foreground: Boolean = false,
+    ) {
+        val userId = userManager.userState.value.data?.id ?: 0
+        if (userId <= 0) return
+        val session = favoriteSession(userId, localSettingManager.localSettingState.value.comicApiSource)
+        if (foreground) favoriteForeground.value = true
+        if (favoritePreloadCompleted || favoritePreloadJob?.isActive == true) return
+        val appContext = context.applicationContext
+        favoritePreloadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val pages = session.firstDisplayPage()
+                currentCoroutineContext().ensureActive()
+                val firstPage = pages.firstOrNull() ?: return@launch
+                _folderList.value = firstPage.folder_list ?: emptyMap()
+                _preloadedFavoritePage.value = firstPage
+                // Publishing the warm cache must not restart an already visible favorites page.
+                favoritePreloadCompleted = true
+                val coverComics = pages.flatMap { it.list }.mapNotNull { item ->
+                        item.id.trim().toIntOrNull()?.takeIf { it > 0 }?.let { id ->
+                            Comic.create(id, item.name, emptyList(), item.image)
+                        }
+                }
+                preloadComicCovers(appContext, imageLoader, coverComics, localSettingManager.localSettingState.value.coverCacheDurationHours)
+                combine(homeReady, favoriteForeground) { ready, priority -> ready || priority }.first { it }
+                if (localSettingManager.localSettingState.value.comicApiSource != COMIC_API_SOURCE_NETWORK) {
+                    when (val taggedPage = userRepository.getCollectComicList(1, CollectComicOrderFilter.COLLECT_TIME, 0, enrichTags = true)) {
+                        is NetWorkResult.Success -> {
+                            currentCoroutineContext().ensureActive()
+                            _preloadedFavoritePage.value = taggedPage.data
+                            invalidateCollectFilterStats()
+                            if (collectFilterStatsRequested) refreshCollectTagCounts()
+                        }
+                        is NetWorkResult.Error -> logError("UserViewModel", "预加载收藏标签失败：${taggedPage.message}")
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                logError("UserViewModel", "收藏预热失败：${error.message}")
+            }
+        }
+    }
 
     fun changeCollectComicOrder(order: CollectComicOrderFilter) {
         _collectComicOrder.update {
             order
         }
-        refreshCollectTagCounts()
+        invalidateCollectFilterStats()
     }
 
     fun updateCollectSearchText(value: String) {
@@ -165,6 +293,10 @@ class UserViewModel(
         _collectComicFilter.update { it.copy(selectedTags = tags) }
     }
 
+    fun updateCollectSelectedRoles(roles: Set<String>) {
+        _collectComicFilter.update { it.copy(selectedRoles = roles) }
+    }
+
     fun updateCollectTagLogic(logic: TagFilterLogic) {
         _collectComicFilter.update { it.copy(tagLogic = logic) }
     }
@@ -173,9 +305,13 @@ class UserViewModel(
         _collectComicFilter.update { it.copy(selectedAuthors = authors) }
     }
 
+    fun updateCollectSelectedTypes(types: Set<String>) {
+        _collectComicFilter.update { it.copy(selectedTypes = types) }
+    }
+
     fun changeFolder(folderId: Int) {
         _selectedFolderId.update { folderId }
-        refreshCollectTagCounts()
+        invalidateCollectFilterStats()
     }
 
     fun enterCollectEdit(comicId: Int) {
@@ -258,6 +394,20 @@ class UserViewModel(
         }
     }
 
+    /** Clears the startup preload so a user initiated refresh always hits fresh collection data. */
+    fun refreshCollectContent() {
+        favoriteWarmup?.close()
+        favoriteWarmup = null
+        favoriteWarmupKey = null
+        favoritePreloadJob?.cancel()
+        favoritePreloadJob = null
+        favoritePreloadCompleted = false
+        _preloadedFavoritePage.value = null
+        _favoritePreloadVersion.update { it + 1 }
+        invalidateCollectFilterStats()
+        refreshFolderList()
+    }
+
     fun createFolder(name: String) {
         viewModelScope.launch {
             when (val data = comicRepository.createFavoriteFolder(name)) {
@@ -296,59 +446,132 @@ class UserViewModel(
     }
 
     fun refreshCollectTagCounts() {
-        viewModelScope.launch {
-            val blockedTagList = localSettingManager.localSettingState.value.blockedTagList
-            val order = _collectComicOrder.value
-            val folderId = _selectedFolderId.value
+        collectFilterStatsRequested = true
+        collectTagCountJob?.cancel()
+        val blockedTagList = localSettingManager.localSettingState.value.blockedTagList
+        val order = _collectComicOrder.value
+        val folderId = _selectedFolderId.value
+        val shouldEnrichTags = localSettingManager.localSettingState.value.comicApiSource != COMIC_API_SOURCE_NETWORK
+        val requestKey = listOf(
+            order.value,
+            folderId,
+            localSettingManager.localSettingState.value.comicApiSource,
+            blockedTagList.joinToString("\u0001"),
+        ).joinToString("|")
+        if (collectTagCountKey == requestKey) return
+        collectTagCountKey = ""
+        _collectTagCounts.value = emptyMap()
+        _collectRoleCounts.value = emptyMap()
+        _collectAuthorCounts.value = emptyMap()
+        _collectTypeCounts.value = emptyMap()
+        collectTagCountJob = viewModelScope.launch(Dispatchers.IO) {
             val tagCounts = mutableMapOf<String, Int>()
             val authorCounts = mutableMapOf<String, Int>()
-            var page = 1
-            var loaded = 0
-            var total = Int.MAX_VALUE
-            while (loaded < total && page <= 100) {
-                when (val data = userRepository.getCollectComicList(page, order, folderId)) {
-                    is NetWorkResult.Error -> {
-                        toastManager.showAsync(data.message)
-                        return@launch
-                    }
+            val roleCounts = mutableMapOf<String, Int>()
+            val typeCounts = mutableMapOf<String, Int>()
+            fun consume(page: UserCollectComicListResponse) {
+                page.toComicList().filterBlockedTags(blockedTagList).forEach { comic ->
+                    comic.tagList.forEach { tag -> tagCounts[tag] = (tagCounts[tag] ?: 0) + 1 }
+                    comic.authorList.forEach { author -> authorCounts[author] = (authorCounts[author] ?: 0) + 1 }
+                    comic.roleList.forEach { role -> roleCounts[role] = (roleCounts[role] ?: 0) + 1 }
+                    comic.typeList.forEach { type -> typeCounts[type] = (typeCounts[type] ?: 0) + 1 }
+                }
+                _collectTagCounts.value = tagCounts.toSortedMap()
+                _collectRoleCounts.value = roleCounts.toSortedMap()
+                _collectAuthorCounts.value = authorCounts.toSortedMap()
+                _collectTypeCounts.value = typeCounts.toSortedMap()
+            }
 
-                    is NetWorkResult.Success -> {
-                        val comics = data.data.toComicList().filterBlockedTags(blockedTagList)
-                        comics.flatMap { it.tagList }.forEach { tag ->
-                            tagCounts[tag] = (tagCounts[tag] ?: 0) + 1
+            val firstPage = if (
+                order == CollectComicOrderFilter.COLLECT_TIME &&
+                folderId == 0
+            ) {
+                _preloadedFavoritePage.value?.takeIf { page ->
+                    !shouldEnrichTags || page.list.any { item ->
+                        item.tags.orEmpty().isNotEmpty() || item.hidden_tags.orEmpty().isNotEmpty()
+                    }
+                }
+            } else {
+                null
+            }
+            val firstResult = firstPage?.let { NetWorkResult.Success(it) }
+                ?: userRepository.getCollectComicList(1, order, folderId, enrichTags = shouldEnrichTags)
+            val firstData = when (firstResult) {
+                is NetWorkResult.Error -> {
+                    toastManager.showAsync(firstResult.message)
+                    return@launch
+                }
+                is NetWorkResult.Success -> firstResult.data
+            }
+            consume(firstData)
+
+            val pageSize = firstData.list.size
+            val total = maxOf(firstData.total, firstData.count)
+            val pageCount = if (pageSize == 0 || total <= pageSize) {
+                1
+            } else {
+                ((total + pageSize - 1) / pageSize).coerceAtMost(100)
+            }
+            if (pageCount > 1) {
+                val pageConcurrency = if (shouldEnrichTags) {
+                    COLLECT_DETAIL_STATS_PAGE_CONCURRENCY
+                } else {
+                    COLLECT_STATS_PAGE_CONCURRENCY
+                }
+                coroutineScope {
+                    (2..pageCount).chunked(pageConcurrency).forEach { pageNumbers ->
+                        pageNumbers.map { page ->
+                            async {
+                                userRepository.getCollectComicList(page, order, folderId, enrichTags = shouldEnrichTags)
+                            }
+                        }.awaitAll().forEach { result ->
+                            when (result) {
+                                is NetWorkResult.Error -> logError("UserViewModel", "收藏筛选统计页失败：${result.message}")
+                                is NetWorkResult.Success -> consume(result.data)
+                            }
                         }
-                        comics.flatMap { it.authorList }.forEach { author ->
-                            authorCounts[author] = (authorCounts[author] ?: 0) + 1
-                        }
-                        total = data.data.total
-                        loaded += data.data.list.size
-                        if (data.data.list.isEmpty()) break
-                        page += 1
                     }
                 }
             }
-            _collectTagCounts.value = tagCounts.toSortedMap()
-            _collectAuthorCounts.value = authorCounts.toSortedMap()
+            collectTagCountKey = requestKey
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (collectTagCountJob === job && collectTagCountKey.isBlank()) {
+                    collectTagCountJob = null
+                }
+            }
         }
     }
 
+    private fun invalidateCollectFilterStats() {
+        collectTagCountJob?.cancel()
+        collectTagCountKey = ""
+        _collectTagCounts.value = emptyMap()
+        _collectRoleCounts.value = emptyMap()
+        _collectAuthorCounts.value = emptyMap()
+        _collectTypeCounts.value = emptyMap()
+    }
+
+    private companion object {
+        const val COLLECT_STATS_PAGE_CONCURRENCY = 4
+        const val COLLECT_DETAIL_STATS_PAGE_CONCURRENCY = 3
+    }
+
     private val _historyRefreshVersion = MutableStateFlow(0)
+    val historyPagination = ComicPageController()
+
+    fun refreshHistoryComics() {
+        _historyRefreshVersion.update { it + 1 }
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val historyComicPager = combine(
-        localSettingManager.localSettingState,
-        _historyRefreshVersion
-    ) { localSetting, _ -> localSetting }
-        .flatMapLatest { localSetting ->
-        Pager(
-            config = PagingConfig(pageSize = 20, prefetchDistance = 6, initialLoadSize = 20),
-            pagingSourceFactory = {
-                HistoryComicPagingSource(
-                    userRepository,
-                    localSetting.blockedTagList
-                )
-            }
-        ).flow
+    val historyComicPager = historyPagination.pagingFlow(
+        filters = combine(
+            localSettingManager.localSettingState,
+            _historyRefreshVersion,
+        ) { localSetting, refresh -> Triple(localSetting.blockedTagList, localSetting.comicApiSource, refresh) },
+    ) { (blockedTags, _, _) ->
+        HistoryComicPagingSource(userRepository, blockedTags)
     }.cachedIn(viewModelScope)
 
     private val _historyEditState = MutableStateFlow(HistoryEditState())

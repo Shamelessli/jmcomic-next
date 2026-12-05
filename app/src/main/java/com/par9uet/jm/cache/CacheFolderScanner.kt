@@ -176,10 +176,15 @@ class CacheFolderScanner(
     private fun listRootDirectories(): List<Pair<String, String>> {
         val treeUri = getDownloadTreeUri(context)
         if (treeUri == null) {
-            return getDownloadDir(context).listFiles()
-                ?.filter { it.isDirectory }
-                ?.map { it.absolutePath to it.name }
-                .orEmpty()
+            return listOf(getDownloadDir(context), getLegacyDownloadDir(context))
+                .distinctBy(File::getAbsolutePath)
+                .filter(File::isDirectory)
+                .flatMap { rootDir ->
+                    rootDir.listFiles()
+                        ?.filter { it.isDirectory }
+                        ?.map { it.absolutePath to it.name }
+                        .orEmpty()
+                }
         }
         val root = DocumentsContract.buildDocumentUriUsingTree(
             treeUri, DocumentsContract.getTreeDocumentId(treeUri),

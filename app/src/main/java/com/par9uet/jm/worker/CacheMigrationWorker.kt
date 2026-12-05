@@ -14,7 +14,10 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.par9uet.jm.MainActivity
 import com.par9uet.jm.R
+import com.par9uet.jm.cache.NOMEDIA_FILE_NAME
+import com.par9uet.jm.cache.ensureDownloadTreeHiddenFromGallery
 import com.par9uet.jm.cache.cachePathExists
+import com.par9uet.jm.cache.cachePathHasContent
 import com.par9uet.jm.cache.cachePathLength
 import com.par9uet.jm.cache.cachePathSize
 import com.par9uet.jm.cache.deleteCachePath
@@ -67,6 +70,9 @@ class CacheMigrationWorker(
         setCacheMigrationRunning(appContext, true)
         val progressGroupIds = mutableSetOf<Int>()
         try {
+            if (targetTreeUri.isNotBlank()) {
+                ensureDownloadTreeHiddenFromGallery(appContext, targetTreeUri)
+            }
             updateProgress(0, "正在等待当前缓存任务结束")
             while (downloadComicDao.getAll().any { it.status == "downloading" }) delay(750)
 
@@ -134,7 +140,19 @@ class CacheMigrationWorker(
                     chapters.first().groupId.takeIf { it != 0 } ?: chapters.first().id,
                     "生成 JSON"
                 )
-                runCatching { writeDocumentComicCacheConfig(appContext, chapters.first(), chapters) }
+                // Metadata is part of the cache, not disposable migration
+                // state. A failed manifest write must abort before deleting
+                // the source tree, otherwise json/cover files disappear and
+                // the next local-read attempt has no stable index.
+                writeDocumentComicCacheConfig(appContext, chapters.first(), chapters)
+                val rootPath = chapters.first().zipPath
+                    .takeIf { it.isNotBlank() }
+                    ?.let { sourceComicRoot(it) }
+                    ?: getComicDownloadRootPathForRecord(chapters.first())
+                val configPath = rootPath?.let { findCacheChildPath(appContext, it, "config.json") }
+                check(configPath != null && cachePathHasContent(appContext, configPath)) {
+                    "缓存索引写入失败"
+                }
             }
             sourcePaths.sortedByDescending { it.length }.forEach { path ->
                 runCatching { deleteCachePath(appContext, path) }
@@ -221,6 +239,7 @@ class CacheMigrationWorker(
             val source = File(sourcePath)
             if (!source.isDirectory) return
             source.listFiles().orEmpty().forEach { child ->
+                if (child.name == NOMEDIA_FILE_NAME) return@forEach
                 if (child.isDirectory) copyDirectory(child.absolutePath, destinationDirectory(destinationPath, child.name), onBytes)
                 else copyFile(child.absolutePath, destinationFile(destinationPath, child.name, mimeType(child.name)), onBytes)
             }
@@ -237,6 +256,7 @@ class CacheMigrationWorker(
                 val child = DocumentsContract.buildDocumentUriUsingTree(source, cursor.getString(0)).toString()
                 val name = cursor.getString(1)
                 val type = cursor.getString(2)
+                if (name == NOMEDIA_FILE_NAME) continue
                 if (type == DocumentsContract.Document.MIME_TYPE_DIR) copyDirectory(child, destinationDirectory(destinationPath, name), onBytes)
                 else copyFile(child, destinationFile(destinationPath, name, type ?: mimeType(name)), onBytes)
             }
@@ -327,6 +347,9 @@ class CacheMigrationWorker(
             if (isEmpty) DocumentsContract.deleteDocument(appContext.contentResolver, root)
         }
     }
+
+    private fun getComicDownloadRootPathForRecord(record: DownloadComic): String? =
+        record.coverPath.takeIf { it.isNotBlank() }?.let { sourceComicRoot(it) }
 
     private fun mimeType(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
         "webp" -> "image/webp"

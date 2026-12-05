@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,8 +29,10 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Password
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,26 +42,45 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.par9uet.jm.store.LocalSettingManager
 import com.par9uet.jm.store.UserManager
+import com.par9uet.jm.data.models.HomeComicSwiperItem
 import com.par9uet.jm.ui.components.Comic
+import com.par9uet.jm.ui.components.ComicCoverPreloadEffect
+import com.par9uet.jm.ui.components.ComicPaginationBar
+import com.par9uet.jm.ui.components.HomeCategorySortDialog
+import com.par9uet.jm.ui.components.rememberComicListPagination
 import com.par9uet.jm.ui.components.ComicSkeleton
+import com.par9uet.jm.ui.components.ScrollToTopButton
 import com.par9uet.jm.ui.components.TabSkeleton
 import com.par9uet.jm.ui.components.adaptiveComicGridCells
 import com.par9uet.jm.ui.state.rememberTabIndexState
 import com.par9uet.jm.ui.viewModel.ComicViewModel
+import com.par9uet.jm.ui.viewModel.UserViewModel
+import com.par9uet.jm.ui.pagingSource.COMIC_DISPLAY_PAGE_SIZE
 import com.par9uet.jm.utils.filterBlockedTags
+import com.par9uet.jm.utils.orderHomeCategories
+import coil.ImageLoader
 import org.koin.compose.getKoin
 import org.koin.compose.viewmodel.koinActivityViewModel
 import kotlin.math.abs
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import com.par9uet.jm.ui.theme.revealComicPage
 
 private const val TEXT_DISCOVER = "\u53d1\u73b0\u6f2b\u753b"
 private const val TEXT_FEATURED = "\u7cbe\u9009\u63a8\u8350"
@@ -127,6 +149,7 @@ private fun HomeSkeleton(
 @Composable
 fun HomeScreen(
     comicViewModel: ComicViewModel = koinActivityViewModel(),
+    userViewModel: UserViewModel = koinActivityViewModel(),
     userManager: UserManager = getKoin().get(),
     localSettingManager: LocalSettingManager = getKoin().get()
 ) {
@@ -134,6 +157,8 @@ fun HomeScreen(
     val homeComicState by comicViewModel.homeComicState.collectAsState()
     val isLogin by userManager.isLoginState.collectAsState(false)
     val localSetting by localSettingManager.localSettingState.collectAsState()
+    val context = LocalContext.current
+    val imageLoader: ImageLoader = getKoin().get()
     val onSearch = { mainNavController.navigate("comicSearch") }
     val onDownload = { mainNavController.navigate("download") }
     val onRecommend = { mainNavController.navigate("comicRecommend") }
@@ -147,7 +172,16 @@ fun HomeScreen(
     }
 
     LaunchedEffect(localSetting.comicApiSource) {
-        comicViewModel.getHomeComic()
+        comicViewModel.getHomeComic(forceRefresh = false)
+    }
+
+    LaunchedEffect(isLogin, localSetting.comicApiSource) {
+        if (isLogin) {
+            userViewModel.preloadFavorites(
+                context, imageLoader,
+                homeReady = comicViewModel.homeComicState.map { it.list.isNotEmpty() || !it.isLoading },
+            )
+        }
     }
 
     if (homeComicState.list.isEmpty() && homeComicState.isLoading) {
@@ -161,13 +195,42 @@ fun HomeScreen(
         return
     }
 
-    val selectedTabIndexState = rememberTabIndexState()
+    val categories = remember(homeComicState.list, localSetting.homeCategoryOrder) {
+        orderHomeCategories(homeComicState.list, localSetting.homeCategoryOrder)
+    }
+    var selectedCategoryId by rememberSaveable(
+        localSetting.comicApiSource,
+        localSetting.api,
+    ) { mutableStateOf<String?>(null) }
+    var showCategorySort by rememberSaveable(
+        localSetting.comicApiSource,
+        localSetting.api,
+    ) { mutableStateOf(false) }
+    val selectedTabIndex = categories.indexOfFirst { it.id == selectedCategoryId }
+        .coerceAtLeast(0)
+    val currentPageData = categories.getOrNull(selectedTabIndex)
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
     val onTabClick: (index: Int) -> Unit = {
-        selectedTabIndexState.value = it.coerceIn(0, (homeComicState.list.size - 1).coerceAtLeast(0))
+        selectedCategoryId = categories
+            .getOrNull(it.coerceIn(0, (categories.size - 1).coerceAtLeast(0)))
+            ?.id
+    }
+
+    if (showCategorySort) {
+        HomeCategorySortDialog(
+            categories = homeComicState.list,
+            order = localSetting.homeCategoryOrder,
+            onSave = { order ->
+                selectedCategoryId = currentPageData?.id
+                localSettingManager.updateHomeCategoryOrder(order)
+                showCategorySort = false
+            },
+            onDismiss = { showCategorySort = false },
+        )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        val currentPageData = homeComicState.list.getOrNull(selectedTabIndexState.value)
         val allExcludedTags = remember(localSetting.blockedTagList, localSetting.homeExcludedTags) {
             (localSetting.blockedTagList + localSetting.homeExcludedTags).distinct()
         }
@@ -175,15 +238,32 @@ fun HomeScreen(
             (currentPageData?.list ?: listOf()).filterBlockedTags(allExcludedTags)
         }
         val chipsScrollState = rememberScrollState()
+        val pagination = rememberComicListPagination(
+            comicList.size,
+            selectedTabIndex to allExcludedTags,
+        )
+        val pageComics = comicList.drop(pagination.firstIndex).take(pagination.limit)
+        val nextPageComics = remember(comicList, pagination.state.page, pagination.state.hasNext) {
+            if (pagination.state.hasNext) {
+                comicList.drop(pagination.firstIndex + pagination.limit).take(COMIC_DISPLAY_PAGE_SIZE)
+            } else {
+                emptyList()
+            }
+        }
+        ComicCoverPreloadEffect(nextPageComics, enabled = !homeComicState.isLoading)
         PullToRefreshBox(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
             isRefreshing = homeComicState.isLoading,
             onRefresh = { comicViewModel.getHomeComic() }
         ) {
             LazyVerticalGrid(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(selectedTabIndexState.value, homeComicState.list.size) {
+                    .revealComicPage(
+                        selectedTabIndex to pagination.state.page,
+                        ready = pageComics.isNotEmpty(),
+                    )
+                    .pointerInput(selectedTabIndex, categories.map { it.id }) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val chipsScrollAtDown = chipsScrollState.value
@@ -204,13 +284,14 @@ fun HomeScreen(
                                 abs(totalX) > abs(totalY) * 1.2f
                             ) {
                                 if (totalX < 0) {
-                                    onTabClick(selectedTabIndexState.value + 1)
+                                    onTabClick(selectedTabIndex + 1)
                                 } else {
-                                    onTabClick(selectedTabIndexState.value - 1)
+                                    onTabClick(selectedTabIndex - 1)
                                 }
                             }
                         }
-                    },
+                },
+                state = gridState,
                 columns = adaptiveComicGridCells(localSetting.homeGridColumns),
                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -227,14 +308,15 @@ fun HomeScreen(
                             onSign = onSign
                         )
                         HomeCategoryChips(
-                            categories = homeComicState.list.map { it.title },
-                            selectedIndex = selectedTabIndexState.value,
+                            categories = categories,
+                            selectedIndex = selectedTabIndex,
                             onSelect = onTabClick,
-                            scrollState = chipsScrollState
+                            scrollState = chipsScrollState,
+                            onSort = { showCategorySort = true },
                         )
                     }
                 }
-                items(items = comicList, key = { it.id }) {
+                items(items = pageComics, key = { it.id }) {
                     Comic(it)
                 }
                 if (comicList.isEmpty() && !homeComicState.isLoading) {
@@ -268,6 +350,21 @@ fun HomeScreen(
                     }
                 }
             }
+            ScrollToTopButton(
+                gridState = gridState,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            )
+        }
+        if (pagination.state.enabled) {
+            ComicPaginationBar(
+                state = pagination.state,
+                onPageChange = { page ->
+                    pagination.onPageChange(page)
+                    scope.launch { gridState.scrollToItem(0) }
+                },
+            )
         }
     }
 }
@@ -371,25 +468,36 @@ private fun HomeHeader(
  */
 @Composable
 private fun HomeCategoryChips(
-    categories: List<String>,
+    categories: List<HomeComicSwiperItem>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    scrollState: ScrollState
+    scrollState: ScrollState,
+    onSort: () -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(scrollState),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        categories.forEachIndexed { index, title ->
-            key(title) {
-                CategoryChipItem(
-                    title = title,
-                    selected = selectedIndex == index,
-                    scrollState = scrollState,
-                    onClick = { onSelect(index) }
-                )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(scrollState),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            categories.forEachIndexed { index, category ->
+                key(category.id) {
+                    CategoryChipItem(
+                        title = category.title,
+                        selected = selectedIndex == index,
+                        scrollState = scrollState,
+                        onClick = { onSelect(index) },
+                    )
+                }
+            }
+        }
+        if (categories.size > 1) {
+            IconButton(onClick = onSort) {
+                Icon(Icons.Default.SwapVert, contentDescription = "分类排序")
             }
         }
     }
@@ -402,6 +510,7 @@ private fun CategoryChipItem(
     scrollState: ScrollState,
     onClick: () -> Unit
 ) {
+    val currentOnClick by rememberUpdatedState(onClick)
     val containerColor = if (selected) {
         MaterialTheme.colorScheme.primary
     } else {
@@ -422,7 +531,7 @@ private fun CategoryChipItem(
                 } while (event.changes.any { it.pressed })
                 val scrollDelta = abs(scrollState.value - scrollAtDown)
                 if (scrollDelta < 2) {
-                    onClick()
+                    currentOnClick()
                 }
             }
         },
