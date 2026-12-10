@@ -11,6 +11,8 @@ import com.par9uet.jm.storage.CookieStorage
 import com.par9uet.jm.storage.HistorySearchStorage
 import com.par9uet.jm.storage.LocalSettingStorage
 import com.par9uet.jm.storage.PersonaStorage
+import com.par9uet.jm.storage.RecommendationFeedbackStorage
+import com.par9uet.jm.storage.ReadingPreferenceStorage
 import com.par9uet.jm.storage.ReadHistoryStorage
 import com.par9uet.jm.storage.SecureStorage
 import com.par9uet.jm.storage.UserStorage
@@ -26,6 +28,7 @@ import com.par9uet.jm.store.RemoteSettingManager
 import com.par9uet.jm.store.ToastManager
 import com.par9uet.jm.store.UserManager
 import com.par9uet.jm.network.DohManager
+import com.par9uet.jm.network.ComicApiEndpointTester
 import okhttp3.Dns
 import com.par9uet.jm.task.AppInitTask
 import com.par9uet.jm.ui.viewModel.GlobalViewModel
@@ -56,6 +59,8 @@ val appModule = module {
     single { ReadHistoryStorage(get()) }
     single { AiChatStorage(get(), get()) }
     single { PersonaStorage(get()) }
+    single { RecommendationFeedbackStorage(get()) }
+    single { ReadingPreferenceStorage(get()) }
     single { LauncherDisguiseApplier(get()) }
 
     single { RemoteSettingRepositoryImpl(get(), get()) } bind RemoteSettingRepository::class
@@ -69,6 +74,7 @@ val appModule = module {
     single { HistorySearchManager(get()) } bind AppInitTask::class
     single { ReadHistoryManager(get()) } bind AppInitTask::class
     single { ToastManager() }
+    single { ComicApiEndpointTester(get()) }
     single { DownloadToastAggregator(get()) }
     single { DownloadConcurrencyGate(get()) }
     single { DownloadPageGate() }

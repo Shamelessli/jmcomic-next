@@ -28,6 +28,10 @@ sealed class ImageFetchResult {
 
 interface ComicRepository {
     suspend fun getComicDetail(id: Int): NetWorkResult<ComicDetailResponse>
+    suspend fun getComicDetail(
+        id: Int,
+        backgroundTraffic: Boolean,
+    ): NetWorkResult<ComicDetailResponse> = getComicDetail(id)
     suspend fun likeComic(id: Int): NetWorkResult<LikeComicResponse>
     suspend fun collectComic(id: Int): NetWorkResult<CollectComicResponse>
     suspend fun unCollectComic(id: Int): NetWorkResult<CollectComicResponse>
@@ -35,6 +39,28 @@ interface ComicRepository {
     suspend fun getHomeSwiperComicList(
         onFirstContent: (List<HomeSwiperComicListItemResponse>) -> Unit,
     ): NetWorkResult<List<HomeSwiperComicListItemResponse>> = getHomeSwiperComicList()
+    suspend fun getRandomHomeRecommendations(): List<com.par9uet.jm.data.models.Comic> = emptyList()
+    suspend fun getHomeHotCategories(): List<HomeSwiperComicListItemResponse> = emptyList()
+    suspend fun getPersonalizedHomeRecommendations(
+        tags: List<String>,
+        page: Int,
+    ): List<com.par9uet.jm.data.models.Comic> = emptyList()
+    suspend fun getPersonalizedHomeRecommendations(
+        tags: List<String>,
+        page: Int,
+        onPartialResult: (List<com.par9uet.jm.data.models.Comic>) -> Unit,
+    ): List<com.par9uet.jm.data.models.Comic> {
+        val recommendations = getPersonalizedHomeRecommendations(tags, page)
+        if (recommendations.isNotEmpty()) onPartialResult(recommendations)
+        return recommendations
+    }
+    suspend fun getPersonalizedHomeRecommendations(
+        tags: List<String>,
+        page: Int,
+        tagWeights: Map<String, Float>,
+        onPartialResult: (List<com.par9uet.jm.data.models.Comic>) -> Unit,
+    ): List<com.par9uet.jm.data.models.Comic> =
+        getPersonalizedHomeRecommendations(tags, page, onPartialResult)
     suspend fun getComicPicList(id: Int, shunt: String): NetWorkResult<ComicPicListResponse>
     suspend fun downloadImageBytes(comicId: Int, imageIndex: Int): ByteArray?
 

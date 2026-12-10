@@ -112,7 +112,7 @@ dependencies {
     implementation(libs.androidx.room.paging)
     implementation(libs.jmcomic.api)
     implementation(libs.jmcomic.core) {
-        exclude(group = "org.sejda.imageio", module = "webp-imageio")
+        exclude(group = "io.github.darkxanter", module = "webp-imageio")
     }
     implementation(libs.jmcomic.android.support)
     testImplementation(libs.junit)
